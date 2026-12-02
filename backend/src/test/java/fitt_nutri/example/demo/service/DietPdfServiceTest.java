@@ -44,6 +44,7 @@ class DietPdfServiceTest {
     private static final Function<MealItemModel, Optional<MacrosDTO>> MACROS = i -> switch (String.valueOf(i.getAlimento())) {
         case "Arroz, integral, cozido" -> Optional.of(new MacrosDTO(2.6, 25.8, 1.0, 2.7, 123.5));
         case "Ovo, cozido" -> Optional.of(new MacrosDTO(11.3, 1.0, 9.5, 0.0, 139.5));
+        case "Porção grande" -> Optional.of(new MacrosDTO(40.0, 150.0, 45.0, 10.0, 1234.5));
         default -> Optional.empty();
     };
 
@@ -164,5 +165,57 @@ class DietPdfServiceTest {
         assertTrue(total >= 2, "esperava mais de uma página");
         assertTrue(textoDaPagina(pdf, 1).contains("Página 1 de " + total));
         assertEquals(true, textoDaPagina(pdf, total).contains("Página " + total + " de " + total));
+    }
+    @Test
+    @DisplayName("valores seguem a ordem da tabela nutricional: energia, carboidratos, proteínas, gorduras e fibras")
+    void ordemDosValores() throws IOException {
+        byte[] pdf = service.gerar(dados(List.of(
+                refeicao("08:00", "Café da manhã", null, item("Ovo, cozido", 100.0, "g")))));
+        String texto = textoDaPagina(pdf, 1);
+
+        String[] colunas = {"KCAL", "CARB. (g)", "PROT. (g)", "GORD. (g)", "FIBRAS (g)"};
+        for (int i = 1; i < colunas.length; i++) {
+            assertTrue(texto.indexOf(colunas[i - 1]) < texto.indexOf(colunas[i]), colunas[i - 1] + " antes de " + colunas[i]);
+        }
+        String[] resumo = {"energia", "carboidratos", "proteínas", "gorduras", "fibras"};
+        for (int i = 1; i < resumo.length; i++) {
+            assertTrue(texto.indexOf(resumo[i - 1]) < texto.indexOf(resumo[i]), resumo[i - 1] + " antes de " + resumo[i]);
+        }
+        assertTrue(texto.contains("Total da refeição"));
+    }
+
+    @Test
+    @DisplayName("números grandes usam separador de milhar no formato brasileiro")
+    void separadorDeMilhar() throws IOException {
+        byte[] pdf = service.gerar(dados(List.of(
+                refeicao("12:00", "Almoço", null, item("Porção grande", 1.0, "porção")))));
+        String texto = textoDaPagina(pdf, 1);
+
+        assertTrue(texto.contains("1.234,5"), "kcal com separador de milhar");
+        assertTrue(!texto.contains("1234,5"), "não pode sair sem separador");
+    }
+
+    @Test
+    @DisplayName("nenhuma refeição é dividida entre duas páginas")
+    void refeicaoNaoDividida() throws IOException {
+        List<MealModel> muitas = new ArrayList<>();
+        for (int i = 0; i < 12; i++) {
+            muitas.add(refeicao(String.format("%02d:00", 6 + i), "Refeição " + i, "Observação " + i,
+                    item("Arroz, integral, cozido", 100.0, "g"), item("Ovo, cozido", 50.0, "g"),
+                    item("Arroz, integral, cozido", 80.0, "g"), item("Sem valor", 1.0, "unidade")));
+        }
+        byte[] pdf = service.gerar(dados(muitas));
+
+        int total = paginas(pdf);
+        assertTrue(total >= 2, "esperava mais de uma página");
+        int refeicoesVistas = 0;
+        for (int p = 1; p <= total; p++) {
+            String texto = textoDaPagina(pdf, p);
+            int titulos = texto.split("Refeição \\d+", -1).length - 1;
+            int totais = texto.split("Total da refeição", -1).length - 1;
+            assertEquals(titulos, totais, "página " + p + ": cada refeição deve terminar na mesma página");
+            refeicoesVistas += titulos;
+        }
+        assertEquals(12, refeicoesVistas);
     }
 }

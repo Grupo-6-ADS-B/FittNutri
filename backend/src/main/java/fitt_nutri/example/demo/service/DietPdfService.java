@@ -28,6 +28,7 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
@@ -41,6 +42,12 @@ import java.util.function.Function;
  * O serviço não acessa banco nem segurança: recebe os dados prontos (ver {@link Dados}), o que o
  * deixa fácil de testar. Os valores nutricionais vêm de uma função, porque o cálculo mora no MealService.
  * Quando um item não tem valor nutricional, o PDF mostra "—" em vez de um zero que enganaria.
+ *
+ * Layout:
+ * - os valores seguem a ordem da tabela nutricional: energia (kcal), carboidratos, proteínas, gorduras e fibras;
+ * - cada refeição é uma tabela com os valores por alimento e uma linha de total, sempre inteira em uma página;
+ * - para não sobrar espaço em branco, as refeições de cada página (menos a última) são "esticadas":
+ *   as linhas ganham um pouco mais de altura e os blocos, mais espaço entre si, até preencher a página.
  */
 @Component
 public class DietPdfService {
@@ -64,14 +71,28 @@ public class DietPdfService {
     private static final Font F_SECAO = new Font(Font.HELVETICA, 11, Font.BOLD, VERDE);
     private static final Font F_REFEICAO = new Font(Font.HELVETICA, 12, Font.BOLD, TEXTO);
     private static final Font F_REFEICAO_KCAL = new Font(Font.HELVETICA, 11, Font.BOLD, VERDE);
-    private static final Font F_COLUNA = new Font(Font.HELVETICA, 8, Font.BOLD, CINZA_TEXTO);
-    private static final Font F_ITEM = new Font(Font.HELVETICA, 10, Font.NORMAL, TEXTO);
-    private static final Font F_MACRO_ROTULO = new Font(Font.HELVETICA, 9, Font.BOLD, CINZA_TEXTO);
-    private static final Font F_MACRO_VALOR = new Font(Font.HELVETICA, 9, Font.NORMAL, TEXTO);
+    private static final Font F_COLUNA = new Font(Font.HELVETICA, 7.5f, Font.BOLD, CINZA_TEXTO);
+    private static final Font F_ITEM = new Font(Font.HELVETICA, 9.5f, Font.NORMAL, TEXTO);
+    private static final Font F_TOTAL = new Font(Font.HELVETICA, 9.5f, Font.BOLD, TEXTO);
     private static final Font F_OBS = new Font(Font.HELVETICA, 9, Font.ITALIC, CINZA_TEXTO);
     private static final Font F_RESUMO_NUMERO = new Font(Font.HELVETICA, 15, Font.BOLD, VERDE);
+    private static final Font F_RESUMO_UNIDADE = new Font(Font.HELVETICA, 9, Font.BOLD, VERDE);
     private static final Font F_RESUMO_ROTULO = new Font(Font.HELVETICA, 8, Font.NORMAL, CINZA_TEXTO);
     private static final Font F_AVISO = new Font(Font.HELVETICA, 8, Font.ITALIC, CINZA_TEXTO);
+
+    /** Colunas de cada refeição: alimento, quantidade e os valores na ordem da tabela nutricional. */
+    private static final String[] COLUNAS = {"ALIMENTO", "QUANTIDADE", "KCAL", "CARB. (g)", "PROT. (g)", "GORD. (g)", "FIBRAS (g)"};
+    private static final float[] LARGURAS = {4.0f, 2.6f, 1.25f, 1.1f, 1.1f, 1.1f, 1.2f};
+
+    private static final float ESPACO_CABECALHO = 12f;
+    private static final float ESPACO_BLOCOS = 16f;
+    private static final float PADDING_LINHA = 6f;
+    /** Quanto cada linha pode crescer (em cima e embaixo) para preencher a página. */
+    private static final float PADDING_EXTRA_MAX = 6f;
+    /** Quanto o espaço entre refeições pode crescer para preencher a página. */
+    private static final float ESPACO_EXTRA_MAX = 18f;
+    /** Folga para arredondamentos do cálculo de altura. */
+    private static final float FOLGA = 8f;
 
     /** Tudo o que o PDF precisa, já carregado. */
     public record Dados(
@@ -85,6 +106,11 @@ public class DietPdfService {
             Function<MealItemModel, Optional<MacrosDTO>> macrosDoItem) {
     }
 
+    /** Quanto as refeições de uma página são esticadas (zero = tamanho normal). */
+    private record Ajuste(float paddingExtra, float espacoExtra) {
+        static final Ajuste NENHUM = new Ajuste(0f, 0f);
+    }
+
     public byte[] gerar(Dados dados) {
         try (ByteArrayOutputStream saida = new ByteArrayOutputStream()) {
             Document doc = new Document(PageSize.A4, 36, 36, 36, 60);
@@ -92,8 +118,13 @@ public class DietPdfService {
             writer.setPageEvent(new Rodape(dados.pacienteNome()));
             doc.open();
 
-            doc.add(cabecalho());
-            doc.add(informacoes(dados));
+            float largura = doc.right() - doc.left();
+            float alturaPagina = doc.top() - doc.bottom() - FOLGA;
+
+            PdfPTable cabecalho = cabecalho();
+            PdfPTable informacoes = informacoes(dados);
+            doc.add(cabecalho);
+            doc.add(informacoes);
 
             List<MealModel> refeicoes = ordenar(dados.refeicoes());
             if (refeicoes.isEmpty()) {
@@ -101,16 +132,32 @@ public class DietPdfService {
                 vazio.setSpacingBefore(18f);
                 doc.add(vazio);
             } else {
-                doc.add(resumoDoDia(refeicoes, dados));
-                for (MealModel refeicao : refeicoes) {
-                    doc.add(blocoRefeicao(refeicao, dados));
+                PdfPTable resumo = resumoDoDia(refeicoes, dados);
+                doc.add(resumo);
+
+                float usadoPrimeira = altura(cabecalho, largura) + ESPACO_CABECALHO
+                        + altura(informacoes, largura) + ESPACO_BLOCOS + altura(resumo, largura);
+                List<List<MealModel>> paginas = paginar(refeicoes, dados, largura, alturaPagina, usadoPrimeira);
+
+                for (int p = 0; p < paginas.size(); p++) {
+                    if (p > 0) {
+                        doc.newPage();
+                    }
+                    List<MealModel> pagina = paginas.get(p);
+                    boolean ultima = p == paginas.size() - 1;
+                    float disponivel = p == 0 ? alturaPagina - usadoPrimeira : alturaPagina;
+                    Ajuste ajuste = ultima ? Ajuste.NENHUM : ajustar(pagina, dados, largura, disponivel);
+                    for (MealModel refeicao : pagina) {
+                        doc.add(blocoRefeicao(refeicao, dados, ajuste, largura, alturaPagina));
+                    }
                 }
             }
 
             Paragraph aviso = new Paragraph(
-                    "Valores nutricionais estimados com base nas tabelas TACO e IBGE. "
+                    "Valores nutricionais estimados com base nas tabelas TACO e IBGE, apresentados na ordem da tabela "
+                            + "nutricional (energia, carboidratos, proteínas, gorduras e fibras). "
                             + "Este plano não substitui o acompanhamento com a nutricionista.", F_AVISO);
-            aviso.setSpacingBefore(8f);
+            aviso.setSpacingBefore(ESPACO_BLOCOS);
             doc.add(aviso);
 
             doc.close();
@@ -118,6 +165,74 @@ public class DietPdfService {
         } catch (DocumentException | IOException e) {
             throw new IllegalStateException("Falha ao gerar o PDF do plano alimentar", e);
         }
+    }
+
+    // ------------------------------------------------------------------ paginação
+
+    /**
+     * Distribui as refeições pelas páginas sem dividir nenhuma: se uma refeição não cabe no que sobrou
+     * da página, ela começa na próxima. A primeira página já tem o cabeçalho, os dados e o resumo.
+     */
+    private List<List<MealModel>> paginar(List<MealModel> refeicoes, Dados d, float largura,
+                                          float alturaPagina, float usadoPrimeira) throws DocumentException {
+        List<List<MealModel>> paginas = new ArrayList<>();
+        List<MealModel> atual = new ArrayList<>();
+        float usado = usadoPrimeira;
+        for (MealModel refeicao : refeicoes) {
+            float h = ESPACO_BLOCOS + altura(blocoRefeicao(refeicao, d, Ajuste.NENHUM, largura, alturaPagina), largura);
+            boolean paginaTemConteudo = !atual.isEmpty() || paginas.isEmpty();
+            if (usado + h > alturaPagina && paginaTemConteudo) {
+                paginas.add(atual);
+                atual = new ArrayList<>();
+                usado = 0f;
+            }
+            atual.add(refeicao);
+            usado += h;
+        }
+        paginas.add(atual);
+        return paginas;
+    }
+
+    /** Calcula quanto esticar as refeições de uma página para ocupar o espaço que sobraria em branco. */
+    private Ajuste ajustar(List<MealModel> pagina, Dados d, float largura, float disponivel) throws DocumentException {
+        if (pagina.isEmpty()) {
+            return Ajuste.NENHUM;
+        }
+        float ocupado = 0f;
+        int linhas = 0;
+        for (MealModel refeicao : pagina) {
+            ocupado += ESPACO_BLOCOS + altura(blocoRefeicao(refeicao, d, Ajuste.NENHUM, largura, Float.MAX_VALUE), largura);
+            linhas += itens(refeicao).size() + 1; // itens + linha de total
+        }
+        float sobra = disponivel - ocupado;
+        if (sobra <= 0f || linhas == 0) {
+            return Ajuste.NENHUM;
+        }
+        // Primeiro aumenta a altura das linhas (em cima e embaixo); o que faltar vai para o espaço entre os blocos.
+        float padding = Math.min(PADDING_EXTRA_MAX, sobra / (2f * linhas));
+        float resto = sobra - padding * 2f * linhas;
+        float espaco = Math.min(ESPACO_EXTRA_MAX, Math.max(0f, resto) / pagina.size());
+        Ajuste ajuste = new Ajuste(padding, espaco);
+
+        // Confere com a altura real (quebras de linha podem mudar com o padding) e recua se passar do limite.
+        for (int tentativa = 0; tentativa < 4; tentativa++) {
+            float real = 0f;
+            for (MealModel refeicao : pagina) {
+                real += ESPACO_BLOCOS + ajuste.espacoExtra()
+                        + altura(blocoRefeicao(refeicao, d, ajuste, largura, Float.MAX_VALUE), largura);
+            }
+            if (real <= disponivel) {
+                return ajuste;
+            }
+            ajuste = new Ajuste(ajuste.paddingExtra() * 0.8f, ajuste.espacoExtra() * 0.8f);
+        }
+        return Ajuste.NENHUM;
+    }
+
+    private static float altura(PdfPTable tabela, float largura) {
+        tabela.setTotalWidth(largura);
+        tabela.setLockedWidth(true);
+        return tabela.getTotalHeight();
     }
 
     // ------------------------------------------------------------------ blocos do documento
@@ -131,13 +246,13 @@ public class DietPdfService {
         celula.addElement(new Paragraph("PLANO ALIMENTAR", F_TITULO));
         celula.addElement(new Paragraph("FittNutri  ·  Acompanhamento nutricional", F_SUBTITULO));
         tabela.addCell(celula);
-        tabela.setSpacingAfter(10f);
+        tabela.setSpacingAfter(ESPACO_CABECALHO);
         return tabela;
     }
 
     private PdfPTable informacoes(Dados d) throws DocumentException {
         PdfPTable tabela = tabela(4);
-        tabela.setWidths(new float[]{1.2f, 2.8f, 1.2f, 1.8f});
+        tabela.setWidths(new float[]{1.75f, 3.05f, 1.2f, 1.5f});
 
         String nutri = texto(d.nutricionistaNome());
         if (!nutri.isEmpty() && !texto(d.nutricionistaCrn()).isEmpty()) {
@@ -166,20 +281,20 @@ public class DietPdfService {
         }
 
         PdfPTable externa = tabela(1);
-        externa.setSpacingBefore(14f);
-        externa.setSpacingAfter(4f);
+        externa.setSpacingBefore(ESPACO_BLOCOS);
         externa.setKeepTogether(true);
         PdfPCell titulo = new PdfPCell(new Phrase("Resumo do dia", F_SECAO));
         titulo.setBorder(Rectangle.NO_BORDER);
-        titulo.setPaddingBottom(5f);
+        titulo.setPaddingBottom(6f);
+        titulo.setPaddingLeft(0f);
         externa.addCell(titulo);
 
         PdfPTable caixas = tabela(5);
-        caixas.addCell(caixaResumo(total.vazio ? SEM_VALOR : num(total.kcal), "kcal"));
-        caixas.addCell(caixaResumo(total.vazio ? SEM_VALOR : num(total.proteina) + " g", "proteínas"));
-        caixas.addCell(caixaResumo(total.vazio ? SEM_VALOR : num(total.carboidrato) + " g", "carboidratos"));
-        caixas.addCell(caixaResumo(total.vazio ? SEM_VALOR : num(total.gordura) + " g", "gorduras"));
-        caixas.addCell(caixaResumo(total.vazio ? SEM_VALOR : num(total.fibra) + " g", "fibras"));
+        caixas.addCell(caixaResumo(total.vazio ? SEM_VALOR : num(total.kcal), "kcal", "energia"));
+        caixas.addCell(caixaResumo(total.vazio ? SEM_VALOR : num(total.carboidrato), "g", "carboidratos"));
+        caixas.addCell(caixaResumo(total.vazio ? SEM_VALOR : num(total.proteina), "g", "proteínas"));
+        caixas.addCell(caixaResumo(total.vazio ? SEM_VALOR : num(total.gordura), "g", "gorduras"));
+        caixas.addCell(caixaResumo(total.vazio ? SEM_VALOR : num(total.fibra), "g", "fibras"));
         PdfPCell envoltorio = new PdfPCell(caixas);
         envoltorio.setBorder(Rectangle.NO_BORDER);
         envoltorio.setPadding(0f);
@@ -187,16 +302,22 @@ public class DietPdfService {
         return externa;
     }
 
-    private PdfPTable blocoRefeicao(MealModel refeicao, Dados d) throws DocumentException {
+    private PdfPTable blocoRefeicao(MealModel refeicao, Dados d, Ajuste ajuste, float largura, float alturaPagina)
+            throws DocumentException {
         List<MealItemModel> itens = itens(refeicao);
         Totais total = new Totais();
+        for (MealItemModel item : itens) {
+            d.macrosDoItem().apply(item).ifPresent(total::somar);
+        }
+        float padding = PADDING_LINHA + ajuste.paddingExtra();
 
-        PdfPTable tabela = tabela(3);
-        tabela.setWidths(new float[]{5f, 2.2f, 1.4f});
-        tabela.setKeepTogether(true);
-        tabela.setSpacingBefore(12f);
+        PdfPTable tabela = tabela(COLUNAS.length);
+        tabela.setWidths(LARGURAS);
+        tabela.setSpacingBefore(ESPACO_BLOCOS + ajuste.espacoExtra());
+        // Faixa do título e cabeçalho das colunas: repetidos se uma refeição maior que a página precisar quebrar
+        tabela.setHeaderRows(2);
 
-        // Faixa com horário + nome da refeição e o total de kcal
+        // Faixa: horário + nome à esquerda, energia total à direita
         String horario = texto(refeicao.getHorario());
         Phrase titulo = new Phrase();
         if (!horario.isEmpty()) {
@@ -204,45 +325,46 @@ public class DietPdfService {
         }
         titulo.add(new Chunk(valorOuTraco(refeicao.getDescricao()), F_REFEICAO));
         PdfPCell faixa = new PdfPCell(titulo);
-        faixa.setColspan(2);
+        faixa.setColspan(4);
         faixa.setBackgroundColor(VERDE_CLARO);
         faixa.setBorder(Rectangle.NO_BORDER);
         faixa.setPadding(8f);
         tabela.addCell(faixa);
-
-        // Cabeçalho das colunas e itens (o total da faixa é calculado junto)
-        List<PdfPCell> linhas = new java.util.ArrayList<>();
-        linhas.add(celulaColuna("ALIMENTO", Element.ALIGN_LEFT));
-        linhas.add(celulaColuna("QUANTIDADE", Element.ALIGN_LEFT));
-        linhas.add(celulaColuna("KCAL", Element.ALIGN_RIGHT));
-        for (MealItemModel item : itens) {
-            Optional<MacrosDTO> macros = d.macrosDoItem().apply(item);
-            macros.ifPresent(total::somar);
-            linhas.add(celulaItem(valorOuTraco(item.getAlimento()), Element.ALIGN_LEFT));
-            linhas.add(celulaItem(quantidade(item), Element.ALIGN_LEFT));
-            linhas.add(celulaItem(macros.map(m -> num(m.kcal())).orElse(SEM_VALOR), Element.ALIGN_RIGHT));
-        }
-
         PdfPCell kcalFaixa = new PdfPCell(new Phrase(total.vazio ? SEM_VALOR : num(total.kcal) + " kcal", F_REFEICAO_KCAL));
+        kcalFaixa.setColspan(COLUNAS.length - 4);
         kcalFaixa.setBackgroundColor(VERDE_CLARO);
         kcalFaixa.setBorder(Rectangle.NO_BORDER);
         kcalFaixa.setHorizontalAlignment(Element.ALIGN_RIGHT);
         kcalFaixa.setPadding(8f);
         tabela.addCell(kcalFaixa);
-        linhas.forEach(tabela::addCell);
 
-        // Macros da refeição
-        PdfPCell macros = new PdfPCell(linhaMacros(total));
-        macros.setColspan(3);
-        macros.setBackgroundColor(CINZA_CLARO);
-        macros.setBorder(Rectangle.NO_BORDER);
-        macros.setPadding(7f);
-        tabela.addCell(macros);
+        for (int i = 0; i < COLUNAS.length; i++) {
+            tabela.addCell(celulaColuna(COLUNAS[i], i < 2 ? Element.ALIGN_LEFT : Element.ALIGN_RIGHT));
+        }
 
-        // Observação da refeição
+        for (MealItemModel item : itens) {
+            Optional<MacrosDTO> m = d.macrosDoItem().apply(item);
+            tabela.addCell(celulaItem(valorOuTraco(item.getAlimento()), Element.ALIGN_LEFT, F_ITEM, null, padding));
+            tabela.addCell(celulaItem(quantidade(item), Element.ALIGN_LEFT, F_ITEM, null, padding));
+            tabela.addCell(celulaItem(m.map(x -> num(x.kcal())).orElse(SEM_VALOR), Element.ALIGN_RIGHT, F_ITEM, null, padding));
+            tabela.addCell(celulaItem(m.map(x -> num(x.carboidrato())).orElse(SEM_VALOR), Element.ALIGN_RIGHT, F_ITEM, null, padding));
+            tabela.addCell(celulaItem(m.map(x -> num(x.proteina())).orElse(SEM_VALOR), Element.ALIGN_RIGHT, F_ITEM, null, padding));
+            tabela.addCell(celulaItem(m.map(x -> num(x.lipideos())).orElse(SEM_VALOR), Element.ALIGN_RIGHT, F_ITEM, null, padding));
+            tabela.addCell(celulaItem(m.map(x -> num(x.fibra())).orElse(SEM_VALOR), Element.ALIGN_RIGHT, F_ITEM, null, padding));
+        }
+
+        // Linha de total, alinhada nas mesmas colunas e na mesma ordem
+        PdfPCell rotuloTotal = celulaItem("Total da refeição", Element.ALIGN_LEFT, F_TOTAL, CINZA_CLARO, padding);
+        rotuloTotal.setColspan(2);
+        tabela.addCell(rotuloTotal);
+        double[] valores = {total.kcal, total.carboidrato, total.proteina, total.gordura, total.fibra};
+        for (double v : valores) {
+            tabela.addCell(celulaItem(total.vazio ? SEM_VALOR : num(v), Element.ALIGN_RIGHT, F_TOTAL, CINZA_CLARO, padding));
+        }
+
         if (!texto(refeicao.getObservacao()).isEmpty()) {
             PdfPCell obs = new PdfPCell(new Phrase("Observação: " + refeicao.getObservacao().trim(), F_OBS));
-            obs.setColspan(3);
+            obs.setColspan(COLUNAS.length);
             obs.setBorder(Rectangle.LEFT);
             obs.setBorderColor(VERDE);
             obs.setBorderWidthLeft(2f);
@@ -251,21 +373,10 @@ public class DietPdfService {
             obs.setPaddingBottom(6f);
             tabela.addCell(obs);
         }
-        return tabela;
-    }
 
-    private Phrase linhaMacros(Totais t) {
-        Phrase frase = new Phrase();
-        String[][] pares = {
-                {"Proteínas ", t.vazio ? SEM_VALOR : num(t.proteina) + " g"},
-                {"Carboidratos ", t.vazio ? SEM_VALOR : num(t.carboidrato) + " g"},
-                {"Gorduras ", t.vazio ? SEM_VALOR : num(t.gordura) + " g"},
-                {"Fibras ", t.vazio ? SEM_VALOR : num(t.fibra) + " g"}};
-        for (int i = 0; i < pares.length; i++) {
-            frase.add(new Chunk(pares[i][0], F_MACRO_ROTULO));
-            frase.add(new Chunk(pares[i][1] + (i < pares.length - 1 ? "     " : ""), F_MACRO_VALOR));
-        }
-        return frase;
+        // Refeição inteira na mesma página; só uma refeição maior que a página inteira pode quebrar.
+        tabela.setKeepTogether(altura(tabela, largura) <= alturaPagina);
+        return tabela;
     }
 
     // ------------------------------------------------------------------ células e utilitários
@@ -288,24 +399,31 @@ public class DietPdfService {
         c.setBorder(Rectangle.BOTTOM);
         c.setBorderColor(LINHA);
         c.setBorderWidth(0.6f);
+        c.setVerticalAlignment(Element.ALIGN_MIDDLE);
         c.setPaddingTop(6f);
-        c.setPaddingBottom(6f);
+        c.setPaddingBottom(7f);
         c.setPaddingLeft(2f);
         return c;
     }
 
-    private PdfPCell caixaResumo(String valor, String rotulo) {
+    private PdfPCell caixaResumo(String valor, String unidade, String rotulo) {
         PdfPCell c = new PdfPCell();
         c.setBackgroundColor(VERDE_CLARO);
         c.setBorder(Rectangle.LEFT | Rectangle.RIGHT);
         c.setBorderColor(Color.WHITE);
         c.setBorderWidth(3f);
-        c.setPadding(8f);
-        Paragraph numero = new Paragraph(valor, F_RESUMO_NUMERO);
-        numero.setAlignment(Element.ALIGN_CENTER);
+        c.setPaddingTop(8f);
+        c.setPaddingBottom(10f);
+        Phrase numero = new Phrase();
+        numero.add(new Chunk(valor, F_RESUMO_NUMERO));
+        if (!SEM_VALOR.equals(valor)) {
+            numero.add(new Chunk(" " + unidade, F_RESUMO_UNIDADE));
+        }
+        Paragraph p = new Paragraph(numero);
+        p.setAlignment(Element.ALIGN_CENTER);
         Paragraph legenda = new Paragraph(rotulo, F_RESUMO_ROTULO);
         legenda.setAlignment(Element.ALIGN_CENTER);
-        c.addElement(numero);
+        c.addElement(p);
         c.addElement(legenda);
         return c;
     }
@@ -314,23 +432,29 @@ public class DietPdfService {
         PdfPCell c = new PdfPCell(new Phrase(texto, F_COLUNA));
         c.setBorder(Rectangle.BOTTOM);
         c.setBorderColor(LINHA);
-        c.setBorderWidth(0.6f);
+        c.setBorderWidth(0.8f);
         c.setHorizontalAlignment(alinhamento);
-        c.setPaddingTop(6f);
-        c.setPaddingBottom(4f);
+        c.setVerticalAlignment(Element.ALIGN_BOTTOM);
+        c.setPaddingTop(7f);
+        c.setPaddingBottom(5f);
         c.setPaddingLeft(alinhamento == Element.ALIGN_LEFT ? 8f : 2f);
         c.setPaddingRight(alinhamento == Element.ALIGN_RIGHT ? 8f : 2f);
         return c;
     }
 
-    private PdfPCell celulaItem(String texto, int alinhamento) {
-        PdfPCell c = new PdfPCell(new Phrase(texto, F_ITEM));
+    private PdfPCell celulaItem(String texto, int alinhamento, Font fonte, Color fundo, float padding) {
+        PdfPCell c = new PdfPCell(new Phrase(texto, fonte));
         c.setBorder(Rectangle.BOTTOM);
         c.setBorderColor(LINHA);
         c.setBorderWidth(0.4f);
+        if (fundo != null) {
+            c.setBackgroundColor(fundo);
+            c.setBorder(Rectangle.NO_BORDER);
+        }
         c.setHorizontalAlignment(alinhamento);
-        c.setPaddingTop(5f);
-        c.setPaddingBottom(5f);
+        c.setVerticalAlignment(Element.ALIGN_MIDDLE);
+        c.setPaddingTop(padding);
+        c.setPaddingBottom(padding);
         c.setPaddingLeft(alinhamento == Element.ALIGN_LEFT ? 8f : 2f);
         c.setPaddingRight(alinhamento == Element.ALIGN_RIGHT ? 8f : 2f);
         return c;
@@ -358,8 +482,9 @@ public class DietPdfService {
         return (numero + " " + texto(item.getUnidade())).trim();
     }
 
+    /** Número com uma casa decimal e separador de milhar (1.400,4). */
     private static String num(double valor) {
-        return String.format(PT_BR, "%.1f", valor);
+        return String.format(PT_BR, "%,.1f", valor);
     }
 
     private static String texto(String valor) {
