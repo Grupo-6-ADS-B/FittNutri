@@ -173,7 +173,7 @@ class DietPdfServiceTest {
                 refeicao("08:00", "Café da manhã", null, item("Ovo, cozido", 100.0, "g")))));
         String texto = textoDaPagina(pdf, 1);
 
-        String[] colunas = {"KCAL", "CARB. (g)", "PROT. (g)", "GORD. (g)", "FIBRAS (g)"};
+        String[] colunas = {"ENERGIA", "CARB.", "PROT.", "GORD.", "FIBRAS"};
         for (int i = 1; i < colunas.length; i++) {
             assertTrue(texto.indexOf(colunas[i - 1]) < texto.indexOf(colunas[i]), colunas[i - 1] + " antes de " + colunas[i]);
         }
